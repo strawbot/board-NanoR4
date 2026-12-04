@@ -19,6 +19,7 @@
 #include "sr595_hw.h"
 #include "limb_uart.h"
 #include "limb_bleed.h"
+#include "limb_loader.h"
 #include "calib.h"
 #include "robot_model.h"
 #include "vin_sense.h"
@@ -151,6 +152,7 @@ void hal_entry(void)
     usart_transport_init();
 
     limb_uart_init(); // inert unless LIMB_UART_DEV; prints on an Open()/baud error -- needs the transport up
+    limb_loader_init(); // binds the limb UART + node images to Robot's node_loader (ldr-go, ldr2-go)
     limb_bleed_init(); // inert unless LIMB_UART_DEV; D10 (P112) as the Coms/Muscle bleed gate, boots in Muscle (off)
     usart_drain();
 
