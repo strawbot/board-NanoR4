@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "tea.h" // Event
+#include "limb_bus.h"
 
 // Fires once the most recent send's bytes have all actually gone out on
 // the wire -- not an ack, just "the TX buffer is free to reuse." See
@@ -16,6 +17,9 @@
 // limb_uart_init() leaves it at no_action by default so an unrelated
 // send (e.g. a plain limb-ping) firing it is harmless.
 extern Event limb_uart_tx_complete_event;
+
+// The Nano's one limb bus (valid in env:nano_r4_limb; other environments never use it).
+limb_bus_t *limb_uart_bus(void);
 
 // limb_uart_init — reconfigure D11/D12 (P109/P110) for SCI9, open the UART
 // at LIMB_UART_BAUD (limb_uart.c), and bind it to limb_bus. Call

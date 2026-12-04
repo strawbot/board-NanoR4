@@ -68,7 +68,9 @@
 #include "limb_bus.h"
 #include "limb_bus_update.h" // LIMB_APP_HEADER_OFFSET/MAGIC, header shape
 #include "limb_bus_update_sender.h" // the adaptive sender behind limb-fw-test / limb-fw-size
-#include "limb_uart.h" // limb_uart_tx_complete_event -- limb-fw-pipeline only
+#include "limb_uart.h" // limb_uart_tx_complete_event (limb-fw-pipeline only), limb_uart_bus()
+
+#define BUS limb_uart_bus() // the Nano has one limb bus
 
 // Must match board-Nucleo446/Board/limb_update_flash.c's
 // LIMB_MODULE_TYPE_BENCH -- no project-wide module-type enum exists yet
@@ -173,7 +175,7 @@ static void send_start(const char *tag, const uint8_t *src, uint32_t size, uint3
     send_tag = tag;
     send_size = size;
     print(tag); print(": sending "); printDec0(size); print(" B...\n");
-    if (!limb_bus_update_send(TEST_MODULE_TYPE, 1U, src, size, crc, send_done)) {
+    if (!limb_bus_update_send(BUS, TEST_MODULE_TYPE, 1U, src, size, crc, send_done)) {
         print(tag); print(": a transfer is already running\n");
     }
 }
@@ -202,7 +204,7 @@ static void rp_ack(void);
 
 static void rp_fail(const char *why) {
     rp_state = RP_IDLE;
-    never(limb_bus_maint_frame_event);
+    never(BUS->maint_frame_event);
     stop_te(rp_timeout);
     print("limb-fw-redpath: FAIL -- ");
     print(why);
@@ -214,10 +216,10 @@ static void rp_timeout(void) {
 }
 
 static void rp_ack(void) {
-    const limb_bus_maint_frame_t *f = limb_bus_last_maint_frame();
+    const limb_bus_maint_frame_t *f = limb_bus_last_maint_frame(BUS);
     if (f->type != LIMB_TYPE_MAINT_FW_ACK) return;
     stop_te(rp_timeout);
-    never(limb_bus_maint_frame_event);
+    never(BUS->maint_frame_event);
     bool ok = ack_ok(f);
 
     switch (rp_state) {
@@ -227,9 +229,9 @@ static void rp_ack(void) {
         print("limb-fw-redpath: first BEGIN ok, token_a=0x"); printHex(rp_token_a); printCr();
         print("limb-fw-redpath: simulating a controller reboot -- second BEGIN, no abort/reset sent...\n");
         rp_state = RP_WAIT_BEGIN2;
-        when(limb_bus_maint_frame_event, rp_ack);
+        when(BUS->maint_frame_event, rp_ack);
         after(msec(3000), rp_timeout);
-        limb_bus_send_fw_begin(TEST_MODULE_TYPE, 1U, TEST_IMAGE_SIZE, test_image_crc32);
+        limb_bus_send_fw_begin(BUS, TEST_MODULE_TYPE, 1U, TEST_IMAGE_SIZE, test_image_crc32);
         break;
 
     case RP_WAIT_BEGIN2:
@@ -240,9 +242,9 @@ static void rp_ack(void) {
         print(" -- recovered with no abort/reset message needed\n");
         print("limb-fw-redpath: sending a CHUNK with the STALE pre-reboot token (expect rejection)...\n");
         rp_state = RP_WAIT_STALE;
-        when(limb_bus_maint_frame_event, rp_ack);
+        when(BUS->maint_frame_event, rp_ack);
         after(msec(200), rp_timeout);
-        limb_bus_send_fw_chunk(rp_token_a, 0, test_image, 16);
+        limb_bus_send_fw_chunk(BUS, rp_token_a, 0, test_image, 16);
         break;
 
     case RP_WAIT_STALE:
@@ -250,9 +252,9 @@ static void rp_ack(void) {
         print("limb-fw-redpath: stale token correctly rejected\n");
         print("limb-fw-redpath: sending a CHUNK with the CURRENT token (expect success)...\n");
         rp_state = RP_WAIT_FRESH;
-        when(limb_bus_maint_frame_event, rp_ack);
+        when(BUS->maint_frame_event, rp_ack);
         after(msec(200), rp_timeout);
-        limb_bus_send_fw_chunk(rp_token_b, 0, test_image, 16);
+        limb_bus_send_fw_chunk(BUS, rp_token_b, 0, test_image, 16);
         break;
 
     case RP_WAIT_FRESH:
@@ -275,9 +277,9 @@ void limb_fw_redpath_cli(void) {
     build_test_image();
     print("limb-fw-redpath: sending first BEGIN...\n");
     rp_state = RP_WAIT_BEGIN1;
-    when(limb_bus_maint_frame_event, rp_ack);
+    when(BUS->maint_frame_event, rp_ack);
     after(msec(3000), rp_timeout);
-    limb_bus_send_fw_begin(TEST_MODULE_TYPE, 1U, TEST_IMAGE_SIZE, test_image_crc32);
+    limb_bus_send_fw_begin(BUS, TEST_MODULE_TYPE, 1U, TEST_IMAGE_SIZE, test_image_crc32);
 }
 
 // ── limb-fw-timeout: idle session is abandoned ────────────────────────
@@ -297,7 +299,7 @@ static void to_wait_done(void);
 
 static void to_fail(const char *why) {
     to_state = TO_IDLE;
-    never(limb_bus_maint_frame_event);
+    never(BUS->maint_frame_event);
     stop_te(to_timeout);
     stop_te(to_wait_done);
     print("limb-fw-timeout: FAIL -- ");
@@ -313,16 +315,16 @@ static void to_wait_done(void) {
     print("limb-fw-timeout: wait done -- sending a CHUNK with the original token "
           "(expect rejection: session should have idled out)...\n");
     to_state = TO_WAIT_CHUNK;
-    when(limb_bus_maint_frame_event, to_ack);
+    when(BUS->maint_frame_event, to_ack);
     after(msec(200), to_timeout);
-    limb_bus_send_fw_chunk(to_token, 0, test_image, 16);
+    limb_bus_send_fw_chunk(BUS, to_token, 0, test_image, 16);
 }
 
 static void to_ack(void) {
-    const limb_bus_maint_frame_t *f = limb_bus_last_maint_frame();
+    const limb_bus_maint_frame_t *f = limb_bus_last_maint_frame(BUS);
     if (f->type != LIMB_TYPE_MAINT_FW_ACK) return;
     stop_te(to_timeout);
-    never(limb_bus_maint_frame_event);
+    never(BUS->maint_frame_event);
     bool ok = ack_ok(f);
 
     switch (to_state) {
@@ -354,9 +356,9 @@ void limb_fw_timeout_cli(void) {
     build_test_image();
     print("limb-fw-timeout: sending BEGIN...\n");
     to_state = TO_WAIT_BEGIN;
-    when(limb_bus_maint_frame_event, to_ack);
+    when(BUS->maint_frame_event, to_ack);
     after(msec(3000), to_timeout);
-    limb_bus_send_fw_begin(TEST_MODULE_TYPE, 1U, TEST_IMAGE_SIZE, test_image_crc32);
+    limb_bus_send_fw_begin(BUS, TEST_MODULE_TYPE, 1U, TEST_IMAGE_SIZE, test_image_crc32);
 }
 
 // ── limb-fw-pipeline / limb-fw-size: stream chunks, two deep ──────────
@@ -397,7 +399,7 @@ static void pl_end_ack(void);
 
 static void pl_fail(const char *why) {
     pl_state = PL_IDLE;
-    never(limb_bus_maint_frame_event);
+    never(BUS->maint_frame_event);
     never(limb_uart_tx_complete_event);
     stop_te(pl_timeout);
     print("limb-fw-pipeline: FAIL -- ");
@@ -410,10 +412,10 @@ static void pl_timeout(void) {
 }
 
 static void pl_begin_ack(void) {
-    const limb_bus_maint_frame_t *f = limb_bus_last_maint_frame();
+    const limb_bus_maint_frame_t *f = limb_bus_last_maint_frame(BUS);
     if (f->type != LIMB_TYPE_MAINT_FW_ACK) return;
     stop_te(pl_timeout);
-    never(limb_bus_maint_frame_event);
+    never(BUS->maint_frame_event);
     if (!ack_ok(f) || f->payload_len < 5U) { pl_fail("BEGIN refused"); return; }
     pl_token = ack_token(f);
     pl_begin_ticks = get_ticks();
@@ -425,7 +427,7 @@ static void pl_begin_ack(void) {
     print("limb-fw-pipeline: BEGIN ok (token=0x"); printHex(pl_token);
     print("), streaming "); printDec0(pl_total);
     print(" chunks, two deep, not waiting for acks...\n");
-    when(limb_bus_maint_frame_event, pl_ack_counter); // counts, doesn't gate
+    when(BUS->maint_frame_event, pl_ack_counter); // counts, doesn't gate
     when(limb_uart_tx_complete_event, pl_on_txc);
     pl_state = PL_SENDING;
     pl_queue_one(); // first goes on the wire
@@ -433,7 +435,7 @@ static void pl_begin_ack(void) {
 }
 
 static void pl_ack_counter(void) {
-    const limb_bus_maint_frame_t *f = limb_bus_last_maint_frame();
+    const limb_bus_maint_frame_t *f = limb_bus_last_maint_frame(BUS);
     if (f->type == LIMB_TYPE_MAINT_FW_ACK) pl_acks_seen++;
 }
 
@@ -442,7 +444,7 @@ static void pl_queue_one(void) {
     if (pl_queued >= pl_total) return;
     uint32_t len = pl_size - pl_next_offset;
     if (len > LIMB_MAINT_CHUNK_MAX) len = LIMB_MAINT_CHUNK_MAX;
-    limb_bus_send_fw_chunk(pl_token, pl_next_offset, &pl_src[pl_next_offset], (uint16_t)len);
+    limb_bus_send_fw_chunk(BUS, pl_token, pl_next_offset, &pl_src[pl_next_offset], (uint16_t)len);
     pl_next_offset += len;
     pl_queued++;
     after(msec(1000), pl_timeout); // liveness: re-armed per queued chunk, not a whole-burst budget
@@ -460,23 +462,23 @@ static void pl_on_txc(void) {
     never(limb_uart_tx_complete_event);
     stop_te(pl_timeout);
     pl_chunks_ticks = get_ticks();
-    never(limb_bus_maint_frame_event); // done counting -- END needs the slot
+    never(BUS->maint_frame_event); // done counting -- END needs the slot
     print("limb-fw-pipeline: all "); printDec0(pl_total);
     print(" chunks sent ("); printDec0(pl_acks_seen);
     print(" acks seen so far), sending END...\n");
     pl_state = PL_WAIT_END;
-    when(limb_bus_maint_frame_event, pl_end_ack);
+    when(BUS->maint_frame_event, pl_end_ack);
     // 1000: END waits on a CRC32 readback of the whole staged image and,
     // if UPDATE_META isn't pre-erased, a ~330 ms synchronous erase (§9.13).
     after(msec(1000), pl_timeout);
-    limb_bus_send_fw_end(pl_token);
+    limb_bus_send_fw_end(BUS, pl_token);
 }
 
 static void pl_end_ack(void) {
-    const limb_bus_maint_frame_t *f = limb_bus_last_maint_frame();
+    const limb_bus_maint_frame_t *f = limb_bus_last_maint_frame(BUS);
     if (f->type != LIMB_TYPE_MAINT_FW_ACK) return;
     stop_te(pl_timeout);
-    never(limb_bus_maint_frame_event);
+    never(BUS->maint_frame_event);
     pl_state = PL_IDLE;
     Long end_ticks = get_ticks();
     Long begin_ms = to_msec(pl_begin_ticks - pl_start_ticks);
@@ -505,9 +507,9 @@ static void pl_start(const uint8_t *src, uint32_t size, uint32_t crc) {
     pl_start_ticks = get_ticks();
     print("limb-fw-pipeline: sending BEGIN ("); printDec0(size); print(" B)...\n");
     pl_state = PL_WAIT_BEGIN;
-    when(limb_bus_maint_frame_event, pl_begin_ack);
+    when(BUS->maint_frame_event, pl_begin_ack);
     after(msec(3000), pl_timeout);
-    limb_bus_send_fw_begin(TEST_MODULE_TYPE, 1U, size, crc);
+    limb_bus_send_fw_begin(BUS, TEST_MODULE_TYPE, 1U, size, crc);
 }
 
 void limb_fw_pipeline_cli(void) {

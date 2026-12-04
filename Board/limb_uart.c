@@ -147,11 +147,14 @@ static BQUEUE(256, limb_rxq);
 static void (*volatile g_rx_hook)(uint8_t); // raw byte consumer instead of limb_bus (the RAM-loader session)
 void limb_uart_set_rx_hook(void (*hook)(uint8_t)) { g_rx_hook = hook; }
 
+static limb_bus_t g_bus; // the Nano's one limb bus (D11/D12, SCI9)
+limb_bus_t *limb_uart_bus(void) { return &g_bus; }
+
 static void limb_uart_rx_action(void) {
     while (qbq(limb_rxq) > 0) {
         uint8_t b = pullbq(limb_rxq);
         void (*hook)(uint8_t) = g_rx_hook;
-        if (hook != NULL) { hook(b); } else { limb_bus_feed_rx(b); }
+        if (hook != NULL) { hook(b); } else { limb_bus_feed_rx(&g_bus, b); }
     }
 }
 
@@ -218,7 +221,7 @@ static void limb_uart_callback(uart_callback_args_t *p_args) {
 #endif
         }
         later(*limb_uart_tx_complete_event); // ISR context -- defer to the action queue
-        later(*limb_bus_tx_complete_event);  // the Robot sender's TX credit (limb_bus.h)
+        later(*g_bus.tx_complete_event); // the Robot sender's TX credit (limb_bus.h)
     } else if ((p_args->event & (UART_EVENT_ERR_FRAMING | UART_EVENT_ERR_OVERFLOW |
                                  UART_EVENT_ERR_PARITY | UART_EVENT_BREAK_DETECT)) != 0U) {
         // The FSP event is a bit mask: a break arrives as FRAMING|BREAK together, so test bits,
@@ -276,8 +279,7 @@ void limb_uart_init(void) {
     // unset Event by the time the first send happens.
     never(limb_uart_tx_complete_event);
 
-    limb_bus_bind_hw(&hw);
-    limb_bus_init();
+    limb_bus_init(&g_bus, &hw, false);
 }
 
 // ── ROM-loader mode (Board/limb_loader.c) ───────────────────────────────────

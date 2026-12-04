@@ -79,6 +79,7 @@ Words // Limb drive (PWM model): muscles get on-windows in a 20 ms frame, latche
 End
 
 Words // Limb bus (Robot/io/limb_bus): controller-side frame protocol over SCI9 (D11/D12); only built with env:nano_r4_limb, see Board/limb_uart.c -- inert elsewhere
+	limb-bus limb_bus_cli_select // ( n -- ) select which limb bus limb-ping and limb-debug act on (0 = first; this build has one)
 	limb-ping limb_bus_cli_ping // send a PING frame to the limb-bus node, print health/fault/fw once the reply lands, or "timeout" after 100ms
 	limb-mode limb_bleed_cli_set // ( n -- ) bleed switch on D10 (P112): 0 = Muscle (off), 1 = Coms (on), 2 = Coms gated (on only while transmitting, off for the reply); boots in Muscle
 	limb-mode? limb_bleed_cli_status // print the current Coms/Muscle mode, see Board/limb_bleed.c
