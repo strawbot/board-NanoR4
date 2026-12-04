@@ -3,6 +3,10 @@
 #ifndef BOARD_LIMB_UART_H
 #define BOARD_LIMB_UART_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "tea.h" // Event
 
 // Fires once the most recent send's bytes have all actually gone out on
@@ -23,5 +27,24 @@ void limb_uart_init(void);
 // / R_SCI_UART_Open error codes (0 = FSP_SUCCESS) from the last
 // limb_uart_init() call.
 void limb_uart_cli_status(void);
+
+// limb_uart_cli_sample — CLI word limb-sample: count D12 (P110) edges over ~2 ms (bench diagnostic).
+void limb_uart_cli_sample(void);
+
+// limb_uart_cli_set_baud — CLI word limb-baud ( n -- ): reopen SCI9 at n baud (bench; node must match).
+void limb_uart_cli_set_baud(void);
+
+// ROM-loader mode: reopen SCI9 at the bus baud with EVEN parity and the receiver off, send raw
+// bytes (limb_uart_tx_complete_event fires per send), and reopen normally when done. The bleed
+// follows the current limb-mode as usual. begin returns false if a send is still in flight.
+bool limb_uart_loader_begin(void);
+void limb_uart_loader_send(const uint8_t *buf, size_t len);
+void limb_uart_loader_end(void);
+void limb_uart_loader_set_baud(uint32_t baud); // loader-session baud (default LIMB_LOADER_BAUD, 50000); takes effect at the next begin
+
+// Send raw bytes on the bus UART in normal bus mode (limb_uart_loader_send, after limb_uart_loader_end) and
+// receive the reply bytes through a hook (called from an action, not an interrupt) instead of limb_bus.
+// NULL restores limb_bus. For the RAM-loader session (Board/limb_loader.c).
+void limb_uart_set_rx_hook(void (*hook)(uint8_t));
 
 #endif // BOARD_LIMB_UART_H

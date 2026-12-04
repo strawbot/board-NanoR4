@@ -50,7 +50,7 @@ static const pin_alias_t pin_aliases[] = {
     { 1, 9,  "SER D11 -- sr595_hw GPIO out, or limb_uart SCI9 TX (env:nano_r4_limb)" },
     { 1, 10, "VCOUT (ACMPLP0 output) -- analog_test dac8-cmp; or limb_uart SCI9 RX (env:nano_r4_limb)" },
     { 1, 11, "SRCLK D13 -- sr595_hw, GPIO out" },
-    { 1, 12, "scope marker -- adc_sync, DMA-driven GPIO: high=sample valid, low=re-acquiring" },
+    { 1, 12, "D10 Coms/Muscle bleed gate -- limb_bleed, GPIO out: 1 = Coms (bleed on), 0 = Muscle (env:nano_r4_limb)" },
     { 2, 4,  "LED yellow -- clocks.c blink()" },
     { 3, 3,  "RCLK D9 -- sr595_hw, GPIO out" },
 };

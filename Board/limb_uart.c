@@ -26,6 +26,7 @@
 // architecture doc, both still open on which pins the real board uses.
 
 #include "limb_uart.h"
+#include "limb_bleed.h"
 
 #ifdef LIMB_UART_DEV
 
@@ -52,7 +53,22 @@
 // hardware (250000 is the architecture's number). Both ends must match:
 // change this and board-Nucleo446's together. Write-up:
 // limb_board/SMA_Limb_Bus_Firmware_Update.md §9.10-9.14.
+#ifndef LIMB_UART_BAUD // the analog bus (Stage 2) builds with -DLIMB_UART_BAUD=250000U; see BRINGUP_PLAN.md
 #define LIMB_UART_BAUD 1000000U
+#endif
+
+// Half duplex: the receiver is off while the controller transmits and comes on when the last
+// byte has gone out (the TX-complete interrupt). On the analog bus the request itself leaks into
+// the reply path as edge glitches; a receiver that is off during the request never sees them.
+// -DLIMB_HALF_DUPLEX=0 restores an always-on receiver.
+#ifndef LIMB_HALF_DUPLEX
+#define LIMB_HALF_DUPLEX 1
+#endif
+
+// Microseconds between TX-complete (bleed off) and the receiver coming on.
+#ifndef LIMB_RX_SETTLE_US
+#define LIMB_RX_SETTLE_US 40U
+#endif
 
 #define LIMB_TX_PIN BSP_IO_PORT_01_PIN_09 // D11, P109
 #define LIMB_RX_PIN BSP_IO_PORT_01_PIN_10 // D12, P110
@@ -63,8 +79,19 @@ static fsp_err_t g_limb_baud_err, g_limb_open_err; // queryable via limb_uart_cl
 
 static const sci_uart_extended_cfg_t g_limb_cfg_extend = {
     .clock = SCI_UART_CLOCK_INT,
+#if defined(LIMB_RX_LOWLEVEL)
+    // The analog bus's reply path (current sink -> shunt -> amp -> comparator) glitches at bus
+    // edges; a falling-edge start bit takes each glitch as a frame. Low-level detection rejects
+    // anything shorter than half a bit.
+    .rx_edge_start = SCI_UART_START_BIT_LOW_LEVEL,
+#else
     .rx_edge_start = SCI_UART_START_BIT_FALLING_EDGE,
+#endif
+#if defined(LIMB_RX_NOISEFILTER)
+    .noise_cancel = SCI_UART_NOISE_CANCELLATION_ENABLE,
+#else
     .noise_cancel = SCI_UART_NOISE_CANCELLATION_DISABLE,
+#endif
     .rx_fifo_trigger = SCI_UART_RX_FIFO_TRIGGER_1,
     .p_baud_setting = &g_limb_baud_setting,
     .flow_control = SCI_UART_FLOW_CONTROL_RTS, // unused -- flow_control_pin below is the invalid sentinel, same as g_uart2_cfg_extend
@@ -117,13 +144,21 @@ static const uart_cfg_t g_limb_cfg = {
 // drain cadence can't ever fall behind; it has no overflow check either.
 static BQUEUE(256, limb_rxq);
 
+static void (*volatile g_rx_hook)(uint8_t); // raw byte consumer instead of limb_bus (the RAM-loader session)
+void limb_uart_set_rx_hook(void (*hook)(uint8_t)) { g_rx_hook = hook; }
+
 static void limb_uart_rx_action(void) {
     while (qbq(limb_rxq) > 0) {
-        limb_bus_feed_rx(pullbq(limb_rxq));
+        uint8_t b = pullbq(limb_rxq);
+        void (*hook)(uint8_t) = g_rx_hook;
+        if (hook != NULL) { hook(b); } else { limb_bus_feed_rx(b); }
     }
 }
 
 static uint32_t g_limb_evt_rx, g_limb_evt_txc, g_limb_evt_other;
+// RX line errors, split out so "D12 never moves" and "D12 moves but the bytes are damaged" differ.
+static uint32_t g_limb_err_frame, g_limb_err_over, g_limb_err_parity, g_limb_err_break;
+static uint32_t g_limb_other_ev_or, g_limb_other_ev_last; // events that matched none of the above: OR of all seen, and the latest
 
 // Fires once per frame, when that frame's last byte has actually gone out
 // -- not when a reply ack arrives, just "a TX buffer just became free."
@@ -144,6 +179,7 @@ Event limb_uart_tx_complete_event;
 // maintenance buffers; a third send() while both slots are busy is
 // dropped and counted (g_limb_tx_drop, limb-status) rather than allowed
 // to overwrite a buffer the hardware is still reading.
+static volatile bool g_loader_mode; // ROM-loader download (limb_loader.c): 8E1, receiver stays off
 static volatile bool g_tx_busy;
 static const uint8_t *volatile g_tx_pending_buf;
 static volatile size_t g_tx_pending_len;
@@ -171,11 +207,30 @@ static void limb_uart_callback(uart_callback_args_t *p_args) {
             }
         } else {
             g_tx_busy = false;
+            limb_bleed_tx_end(); // bleed off for the reply (gated mode only)
+#if LIMB_HALF_DUPLEX
+            // The bleed switching off (and the bus recharging) makes a current step that the sense amp
+            // turns into a comparator glitch; let it settle before the receiver can see it.
+            R_BSP_SoftwareDelay(LIMB_RX_SETTLE_US, BSP_DELAY_UNITS_MICROSECONDS);
+            if (!g_loader_mode) {
+                R_SCI9->SCR_b.RE = 1U; // transmit done: listen for the reply
+            }
+#endif
         }
         later(*limb_uart_tx_complete_event); // ISR context -- defer to the action queue
         later(*limb_bus_tx_complete_event);  // the Robot sender's TX credit (limb_bus.h)
+    } else if ((p_args->event & (UART_EVENT_ERR_FRAMING | UART_EVENT_ERR_OVERFLOW |
+                                 UART_EVENT_ERR_PARITY | UART_EVENT_BREAK_DETECT)) != 0U) {
+        // The FSP event is a bit mask: a break arrives as FRAMING|BREAK together, so test bits,
+        // not equality.
+        if ((p_args->event & UART_EVENT_ERR_FRAMING) != 0U) { g_limb_err_frame++; }
+        if ((p_args->event & UART_EVENT_ERR_OVERFLOW) != 0U) { g_limb_err_over++; }
+        if ((p_args->event & UART_EVENT_ERR_PARITY) != 0U) { g_limb_err_parity++; }
+        if ((p_args->event & UART_EVENT_BREAK_DETECT) != 0U) { g_limb_err_break++; }
     } else {
         g_limb_evt_other++;
+        g_limb_other_ev_or |= (uint32_t)p_args->event;
+        g_limb_other_ev_last = (uint32_t)p_args->event;
     }
 }
 
@@ -193,6 +248,10 @@ static void limb_uart_send(const uint8_t *buf, size_t len) {
         }
     )
     if (start) {
+#if LIMB_HALF_DUPLEX
+        R_SCI9->SCR_b.RE = 0U; // stop listening while we talk (and through any chained frame)
+#endif
+        limb_bleed_tx_begin();
         if (R_SCI_UART_Write((uart_ctrl_t *)&g_limb_uart_ctrl, (uint8_t const *)buf, (uint32_t)len) != FSP_SUCCESS) {
             g_limb_tx_err++;
             g_tx_busy = false;
@@ -221,8 +280,72 @@ void limb_uart_init(void) {
     limb_bus_init();
 }
 
+// ── ROM-loader mode (Board/limb_loader.c) ───────────────────────────────────
+// The STM32 ROM bootloader talks 8E1. Same pins, baud and bleed handling as the bus, but even
+// parity and a receiver that stays off (its replies cannot be received over the analog bus, see
+// Robot/io/stm_loader/stm_loader.h). Not for use while limb_bus traffic is in flight.
+// The ROM loader's autobaud is much less forgiving than the app's receiver: on the analog bus every
+// low pulse comes out ~4 us shorter than sent (PA10 capture: 6 us for a 10 us bit at 100 kbaud, 16 us
+// at 50 kbaud) and the loader's 0x7F detection fails at 50 kbaud and above (bench: BRR stays 0, ABRE set)
+// but syncs at 38400, 19200 and 9600. 19200 keeps margin; the loader keeps whatever rate it measured.
+#ifndef LIMB_LOADER_BAUD
+#define LIMB_LOADER_BAUD 19200U
+#endif
+static uint32_t g_loader_baud_req = LIMB_LOADER_BAUD;
+void limb_uart_loader_set_baud(uint32_t b) { g_loader_baud_req = b; }
+static uart_cfg_t g_loader_cfg;
+static sci_uart_extended_cfg_t g_loader_ext;
+static baud_setting_t g_loader_baud;
+
+bool limb_uart_loader_begin(void) {
+    if (g_tx_busy) { return false; }
+    R_SCI_UART_Close((uart_ctrl_t *)&g_limb_uart_ctrl);
+    if (R_SCI_UART_BaudCalculate(g_loader_baud_req, false, 5000U, &g_loader_baud) != FSP_SUCCESS) {
+        R_SCI_UART_Open((uart_ctrl_t *)&g_limb_uart_ctrl, (uart_cfg_t *)&g_limb_cfg);
+        return false;
+    }
+    g_loader_ext = g_limb_cfg_extend;
+    g_loader_ext.p_baud_setting = &g_loader_baud;
+    g_loader_cfg = g_limb_cfg;
+    g_loader_cfg.parity = UART_PARITY_EVEN;
+    g_loader_cfg.p_extend = &g_loader_ext;
+    g_loader_mode = true;
+    g_tx_pending_buf = NULL;
+    if (R_SCI_UART_Open((uart_ctrl_t *)&g_limb_uart_ctrl, &g_loader_cfg) != FSP_SUCCESS) {
+        g_loader_mode = false;
+        R_SCI_UART_Open((uart_ctrl_t *)&g_limb_uart_ctrl, (uart_cfg_t *)&g_limb_cfg);
+        return false;
+    }
+    R_SCI9->SCR_b.RE = 0U;
+    return true;
+}
+
+void limb_uart_loader_end(void) {
+    R_SCI_UART_Close((uart_ctrl_t *)&g_limb_uart_ctrl);
+    g_loader_mode = false;
+    g_tx_busy = false;
+    g_tx_pending_buf = NULL;
+    R_SCI_UART_Open((uart_ctrl_t *)&g_limb_uart_ctrl, (uart_cfg_t *)&g_limb_cfg);
+}
+
+void limb_uart_loader_send(const uint8_t *buf, size_t len) {
+    limb_uart_send(buf, len);
+}
+
+// limb-baud ( n -- ): bench diagnostic. Reopen SCI9 at another baud (the node must be switched to
+// the same rate). Only while the link is idle. The next limb_uart_init (reboot) restores LIMB_UART_BAUD.
+void limb_uart_cli_set_baud(void) {
+    uint32_t b = (uint32_t)ret();
+    if (g_tx_busy || g_loader_mode) { print("limb-baud: busy\n"); return; }
+    R_SCI_UART_Close((uart_ctrl_t *)&g_limb_uart_ctrl);
+    g_limb_baud_err = R_SCI_UART_BaudCalculate(b, false, 5000U, &g_limb_baud_setting);
+    g_limb_open_err = R_SCI_UART_Open((uart_ctrl_t *)&g_limb_uart_ctrl, (uart_cfg_t *)&g_limb_cfg);
+    print("limb-baud: "); printDec0(b); print(" baud err="); printDec0((unsigned)g_limb_baud_err); printCr();
+}
+
 void limb_uart_cli_status(void) {
-    print("limb_uart: baud err=");
+    print("limb_uart: baud="); printDec0((unsigned)LIMB_UART_BAUD);
+    print(" baud err=");
     printDec0((unsigned)g_limb_baud_err);
     print(" open err=");
     printDec0((unsigned)g_limb_open_err);
@@ -232,10 +355,44 @@ void limb_uart_cli_status(void) {
     printDec0(g_limb_evt_txc);
     print(" other=");
     printDec0(g_limb_evt_other);
+    print(" rxerr frame=");
+    printDec0(g_limb_err_frame);
+    print(" over=");
+    printDec0(g_limb_err_over);
+    print(" parity=");
+    printDec0(g_limb_err_parity);
+    print(" break=");
+    printDec0(g_limb_err_break);
+    print(" other_ev or=0x");
+    printHex(g_limb_other_ev_or);
+    print(" last=0x");
+    printHex(g_limb_other_ev_last);
     print(" tx_drop=");
     printDec0(g_limb_tx_drop);
     print(" tx_err=");
     printDec0(g_limb_tx_err);
+    printCr();
+}
+
+// limb-sample ( -- ): bench diagnostic. Watches D12 (P110) as a plain input for ~2 ms in a tight
+// loop and prints how many times it changed and how many samples were low, so "what the pin sees"
+// can be compared with "what the SCI decoded" while a far end is sending.
+void limb_uart_cli_sample(void) {
+    enum { N = 20000 };
+    uint32_t edges = 0, lows = 0;
+    uint32_t prev = (R_PORT1->PIDR >> 10) & 1U;
+    for (uint32_t i = 0; i < N; i++) {
+        uint32_t v = (R_PORT1->PIDR >> 10) & 1U;
+        edges += (v != prev);
+        lows += (v == 0U);
+        prev = v;
+    }
+    print("limb-sample: samples=");
+    printDec0(N);
+    print(" edges=");
+    printDec0(edges);
+    print(" low=");
+    printDec0(lows);
     printCr();
 }
 
@@ -251,6 +408,18 @@ void limb_uart_init(void) {
 
 void limb_uart_cli_status(void) {
     print("limb_uart: not built in this firmware (needs env:nano_r4_limb)\n");
+}
+
+bool limb_uart_loader_begin(void) { return false; }
+void limb_uart_loader_set_baud(uint32_t b) { (void)b; }
+void limb_uart_set_rx_hook(void (*hook)(uint8_t)) { (void)hook; }
+void limb_uart_loader_end(void) {}
+void limb_uart_loader_send(const uint8_t *buf, size_t len) { (void)buf; (void)len; }
+
+void limb_uart_cli_set_baud(void) { (void)ret(); }
+
+void limb_uart_cli_sample(void) {
+    print("limb-sample: not built in this firmware (needs env:nano_r4_limb)\n");
 }
 
 #endif // LIMB_UART_DEV

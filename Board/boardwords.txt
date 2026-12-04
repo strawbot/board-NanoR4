@@ -80,9 +80,18 @@ End
 
 Words // Limb bus (Robot/io/limb_bus): controller-side frame protocol over SCI9 (D11/D12); only built with env:nano_r4_limb, see Board/limb_uart.c -- inert elsewhere
 	limb-ping limb_bus_cli_ping // send a PING frame to the limb-bus node, print health/fault/fw once the reply lands, or "timeout" after 100ms
-	limb-mode limb_bleed_cli_set // ( n -- ) Coms/Muscle switch on D10 (P112): 1 = Coms (bus bleed on), 0 = Muscle (bleed off); boots in Muscle
+	limb-mode limb_bleed_cli_set // ( n -- ) bleed switch on D10 (P112): 0 = Muscle (off), 1 = Coms (on), 2 = Coms gated (on only while transmitting, off for the reply); boots in Muscle
 	limb-mode? limb_bleed_cli_status // print the current Coms/Muscle mode, see Board/limb_bleed.c
 	limb-status limb_uart_cli_status // print SCI9's BaudCalculate/Open error codes (0 = success) from boot, or that this firmware wasn't built with env:nano_r4_limb
+	limb-baud limb_uart_cli_set_baud // ( n -- ) reopen SCI9 at n baud (bench: switch the node's limb-baud to the same rate first)
+	limb-sample limb_uart_cli_sample // watch D12 (P110) as a plain input for ~2 ms and print edge count and low samples
+	ldr-go limb_loader_cli_go // send the embedded node image to a node sitting in its STM32 ROM loader (put it there with the node's `loader` word): blind, paced, 8E1, ends with the option-byte commit; SCI9 returns to bus mode afterwards
+	ldr2-go limb_loader_cli_go2 // two-stage load of a node in its ROM loader: stage 1 blind (RAM mini-loader), stage 2 acknowledged frames with CRC at the bus baud, then the node boots the app
+	ldr-commit limb_loader_cli_commit // sync + only the option-byte write (nSWBOOT0=0/nBOOT0=1) to a node whose loader already holds a good image; the retry for a failed final step
+	ldr-ramtest limb_loader_cli_ramtest // bench diagnostic: the commit sequence but the 64-byte block goes to node RAM 0x20005000 (read back over SWD) to separate link errors from option-byte behaviour
+	ldr-sync limb_loader_cli_sync // bench diagnostic: send only the 0x7F autobaud bytes to a node in its ROM loader (then read USART1_BRR over SWD)
+	ldr-baud limb_loader_cli_baud // ( n -- ) loader-session baud for the next ldr-go/-commit/-sync (default 50000); bench
+	ldr-status limb_loader_cli_status // loader run count, last duration, embedded image sizes
 	limb-debug limb_bus_debug_status // print frames_ok/frames_bad CRC counters, the last validated frame's type/frame_cnt, and (if frames_bad>0) the last rejected frame's raw bytes
 	edge-tx edge_test_cli_tx // (count half-us) wire-margin test: drop D11 out of SCI mode, toggle it `count` times `half-us` apart
 	edge-rx-arm edge_test_cli_rx_arm // (- ) wire-margin test: drop D12 out of SCI mode, count every edge on it via IRQ3 (reset to 0)

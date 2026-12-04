@@ -18,6 +18,7 @@
 #include "wirecal_hw.h"
 #include "sr595_hw.h"
 #include "limb_uart.h"
+#include "limb_bleed.h"
 #include "calib.h"
 #include "robot_model.h"
 #include "vin_sense.h"
@@ -141,11 +142,16 @@ void hal_entry(void)
     vin_sense_init();     // register the divider calibration for the calib file
     power_sense_init();   // register the Vdrain divider's calibration for the calib file
     adc_vref_start();     // track AVCC0 from the internal reference (needs the scheduler)
-    adc_sync_marker_init(); // ELC links + GPT3/P111 scope marker for the hardware-triggered ADC path (Board/adc_sync.c) — dormant until dac8-cmp's carrier runs
+    // adc_sync_marker_init() is deliberately NOT called. Muscle-wire sensing has moved to
+    // the limb processors, so the Nano no longer needs the hardware-triggered ADC path, and
+    // its scope marker owned P112 (Arduino D10) — the pin now reserved for the limb-bus
+    // Coms/Muscle bleed switch. The marker's DMA re-set P112 high after every ADC scan.
+    // The analog-test words (dac8-cmp etc.) are therefore not usable on this build.
     analog_test_init();    // name analog_test.c's self-rescheduling actions for mstats
     usart_transport_init();
 
     limb_uart_init(); // inert unless LIMB_UART_DEV; prints on an Open()/baud error -- needs the transport up
+    limb_bleed_init(); // inert unless LIMB_UART_DEV; D10 (P112) as the Coms/Muscle bleed gate, boots in Muscle (off)
     usart_drain();
 
     print_build_banner();
