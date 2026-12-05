@@ -20,7 +20,11 @@ void limb_bleed_init(void) {
     // Level first, then direction: the pin comes up low and stays low.
     R_IOPORT_PinCfg(&g_ioport_ctrl, LIMB_BLEED_PIN,
         (uint32_t)IOPORT_CFG_PORT_DIRECTION_OUTPUT | (uint32_t)IOPORT_CFG_PORT_OUTPUT_LOW);
+#ifdef LIMB_ONE_WIRE
+    g_mode = 2U; // gated: TRANSMIT_IN low at boot, high only while transmitting
+#else
     g_mode = 0U;
+#endif
 }
 
 static void bleed_pin(bool on) {
@@ -29,6 +33,9 @@ static void bleed_pin(bool on) {
 
 void limb_bleed_set_mode(uint8_t mode) {
     g_mode = (mode > 2U) ? 2U : mode;
+#ifdef LIMB_ONE_WIRE
+    g_mode = 2U; // D10 is TRANSMIT_IN on the one-wire front end: high for every frame, nothing else
+#endif
     bleed_pin(g_mode == 1U); // gated mode starts with the bleed off: it only comes on to transmit
 }
 

@@ -35,6 +35,9 @@ void limb_uart_cli_status(void);
 // limb_uart_cli_sample — CLI word limb-sample: count D12 (P110) edges over ~2 ms (bench diagnostic).
 void limb_uart_cli_sample(void);
 
+// limb_uart_cli_txsample — CLI word limb-txsample: send 8x 0x55 and watch D12 over the frame (bench diagnostic).
+void limb_uart_cli_txsample(void);
+
 // limb_uart_cli_set_baud — CLI word limb-baud ( n -- ): reopen SCI9 at n baud (bench; node must match).
 void limb_uart_cli_set_baud(void);
 

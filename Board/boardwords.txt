@@ -86,6 +86,7 @@ Words // Limb bus (Robot/io/limb_bus): controller-side frame protocol over SCI9 
 	limb-status limb_uart_cli_status // print SCI9's BaudCalculate/Open error codes (0 = success) from boot, or that this firmware wasn't built with env:nano_r4_limb
 	limb-baud limb_uart_cli_set_baud // ( n -- ) reopen SCI9 at n baud (bench: switch the node's limb-baud to the same rate first)
 	limb-sample limb_uart_cli_sample // watch D12 (P110) as a plain input for ~2 ms and print edge count and low samples
+	limb-txsample limb_uart_cli_txsample // send 8x 0x55 and sample D12 as a plain input over the frame: edges/low, tx count, TXD pin PFS
 	ldr-go node_loader_cli_go // send the embedded node image to a node sitting in its STM32 ROM loader (put it there with the node's `loader` word): blind, paced, 8E1, ends with the option-byte commit; SCI9 returns to bus mode afterwards
 	ldr2-go node_loader_cli_go2 // two-stage load of a node in its ROM loader: stage 1 blind (RAM mini-loader), stage 2 acknowledged frames with CRC at the bus baud, then the node boots the app
 	ldr-commit node_loader_cli_commit // sync + only the option-byte write (nSWBOOT0=0/nBOOT0=1) to a node whose loader already holds a good image; the retry for a failed final step

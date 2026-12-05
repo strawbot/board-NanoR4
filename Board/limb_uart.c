@@ -73,6 +73,27 @@
 #define LIMB_TX_PIN BSP_IO_PORT_01_PIN_09 // D11, P109
 #define LIMB_RX_PIN BSP_IO_PORT_01_PIN_10 // D12, P110
 
+// One-wire front end (the limb PCB's UART_IO): D11 (TX) and D12 (RX) are tied together on one net.
+// That net is the comparator output (open collector, R107 1k to 3V3: the reply path) and Q101's gate
+// (the controller's transmit path). A push-pull TXD that idles high would fight every reply the
+// comparator pulls low, so D11 belongs to SCI9 only for the length of a frame: it is released to a
+// plain input (Hi-Z; R107 holds the idle level, which also keeps the limb power latched) between
+// frames. D10 is TRANSMIT_IN, high for the frame: limb_bleed.c is forced to its gated mode 2.
+// Build with -DLIMB_ONE_WIRE (env:nano_r4_limb1w). Without it D11 stays a TXD pin, for the older
+// breadboards where D11 and D12 go to separate nets.
+#ifdef LIMB_ONE_WIRE
+static void tx_pin_drive(void) { // hand D11 to SCI9: TXD idles high, so the net does not move
+    R_IOPORT_PinCfg(&g_ioport_ctrl, LIMB_TX_PIN,
+        (uint32_t)IOPORT_CFG_PERIPHERAL_PIN | (uint32_t)IOPORT_PERIPHERAL_SCI1_3_5_7_9);
+}
+static void tx_pin_release(void) { // D11 Hi-Z: the comparator output owns the net
+    R_IOPORT_PinCfg(&g_ioport_ctrl, LIMB_TX_PIN, (uint32_t)IOPORT_CFG_PORT_DIRECTION_INPUT);
+}
+#else
+#define tx_pin_drive() ((void)0)
+#define tx_pin_release() ((void)0)
+#endif
+
 static sci_uart_instance_ctrl_t g_limb_uart_ctrl;
 static baud_setting_t g_limb_baud_setting; // filled by R_SCI_UART_BaudCalculate() before Open()
 static fsp_err_t g_limb_baud_err, g_limb_open_err; // queryable via limb_uart_cli_status
@@ -210,6 +231,7 @@ static void limb_uart_callback(uart_callback_args_t *p_args) {
             }
         } else {
             g_tx_busy = false;
+            tx_pin_release(); // one-wire: let go of the net before TRANSMIT_IN drops
             limb_bleed_tx_end(); // bleed off for the reply (gated mode only)
 #if LIMB_HALF_DUPLEX
             // The bleed switching off (and the bus recharging) makes a current step that the sense amp
@@ -254,10 +276,13 @@ static void limb_uart_send(const uint8_t *buf, size_t len) {
 #if LIMB_HALF_DUPLEX
         R_SCI9->SCR_b.RE = 0U; // stop listening while we talk (and through any chained frame)
 #endif
-        limb_bleed_tx_begin();
+        limb_bleed_tx_begin(); // TRANSMIT_IN high first (the net still idles high), then take the net
+        tx_pin_drive();
         if (R_SCI_UART_Write((uart_ctrl_t *)&g_limb_uart_ctrl, (uint8_t const *)buf, (uint32_t)len) != FSP_SUCCESS) {
             g_limb_tx_err++;
             g_tx_busy = false;
+            tx_pin_release();
+            limb_bleed_tx_end();
         }
     }
 }
@@ -272,6 +297,7 @@ void limb_uart_init(void) {
 
     g_limb_baud_err = R_SCI_UART_BaudCalculate(LIMB_UART_BAUD, false, 5000U, &g_limb_baud_setting);
     g_limb_open_err = R_SCI_UART_Open((uart_ctrl_t *)&g_limb_uart_ctrl, (uart_cfg_t *)&g_limb_cfg);
+    tx_pin_release(); // one-wire: idle Hi-Z until the first frame
 
     // never(), not left zero-initialized: limb_uart_tx_complete_event
     // fires on every TX completion, including a plain limb-ping's --
@@ -328,6 +354,7 @@ void limb_uart_loader_end(void) {
     g_tx_busy = false;
     g_tx_pending_buf = NULL;
     R_SCI_UART_Open((uart_ctrl_t *)&g_limb_uart_ctrl, (uart_cfg_t *)&g_limb_cfg);
+    tx_pin_release();
 }
 
 void limb_uart_loader_send(const uint8_t *buf, size_t len) {
@@ -398,6 +425,38 @@ void limb_uart_cli_sample(void) {
     printCr();
 }
 
+// limb-txsample ( -- ): bench diagnostic. Sends eight 0x55 bytes through the normal transmit path and
+// samples D12 (P110, the net in one-wire builds) as a plain input over the frame: edges and low
+// samples say whether TXD actually reached the net, and the pin modes show what the driver left behind.
+void limb_uart_cli_txsample(void) {
+    static const uint8_t pat[8] = { 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55 };
+    enum { N = 20000 };
+    uint32_t edges = 0, lows = 0, d10_hi = 0;
+    uint32_t prev = (R_PORT1->PIDR >> 10) & 1U;
+    limb_uart_send(pat, sizeof pat);
+    for (uint32_t i = 0; i < N; i++) {
+        uint32_t pidr = R_PORT1->PIDR;
+        uint32_t v = (pidr >> 10) & 1U;
+        edges += (v != prev);
+        lows += (v == 0U);
+        d10_hi += (pidr >> 12) & 1U; // D10 (P112) = TRANSMIT_IN
+        prev = v;
+    }
+    print("limb-txsample: edges=");
+    printDec0(edges);
+    print(" low=");
+    printDec0(lows);
+    print(" D10-high=");
+    printDec0(d10_hi);
+    print(" txc=");
+    printDec0(g_limb_evt_txc);
+    print(" busy=");
+    printDec0(g_tx_busy ? 1U : 0U);
+    print(" TXD pin PFS=0x");
+    printHex(R_PFS->PORT[1].PIN[9].PmnPFS);
+    printCr();
+}
+
 #else // !LIMB_UART_DEV
 
 #include "cli.h"
@@ -419,6 +478,8 @@ void limb_uart_loader_end(void) {}
 void limb_uart_loader_send(const uint8_t *buf, size_t len) { (void)buf; (void)len; }
 
 void limb_uart_cli_set_baud(void) { (void)ret(); }
+
+void limb_uart_cli_txsample(void) { print("limb-txsample: not built in this firmware (needs env:nano_r4_limb)\n"); }
 
 void limb_uart_cli_sample(void) {
     print("limb-sample: not built in this firmware (needs env:nano_r4_limb)\n");
